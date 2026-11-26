@@ -6,8 +6,9 @@ import Observation
 final class WaterReader {
     static let goalFlOz: Double = 128
 
-    private(set) var ounces: Double = 0
     private(set) var authStatus: AuthStatus = .unknown
+    private var latestReading: (day: Date, ounces: Double)?
+    private var refreshGeneration = 0
 
     enum AuthStatus { case unknown, denied, authorized, unavailable }
 
@@ -18,9 +19,13 @@ final class WaterReader {
         HKQuantityType.quantityType(forIdentifier: .dietaryWater)
     }
 
-    var metGoal: Bool { ounces >= Self.goalFlOz }
+    func ounces(for day: Date) -> Double {
+        guard let latestReading, latestReading.day == day else { return 0 }
+        return latestReading.ounces
+    }
 
     func requestAuthorizationAndStartObserving() async {
+        guard authStatus == .unknown else { return }
         guard HKHealthStore.isHealthDataAvailable(), let waterType else {
             authStatus = .unavailable
             return
@@ -28,7 +33,6 @@ final class WaterReader {
         do {
             try await store.requestAuthorization(toShare: [], read: [waterType])
             authStatus = .authorized
-            await refresh()
             startObserving(type: waterType)
         } catch {
             authStatus = .denied
@@ -36,25 +40,13 @@ final class WaterReader {
     }
 
     func refresh() async {
-        guard let waterType else { return }
-
-        let cal = Calendar.current
-        let start = cal.startOfDay(for: Date())
-        let end = cal.date(byAdding: .day, value: 1, to: start) ?? Date()
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-        let unit = HKUnit.fluidOunceUS()
-
-        let total: Double = await withCheckedContinuation { continuation in
-            let q = HKStatisticsQuery(
-                quantityType: waterType,
-                quantitySamplePredicate: predicate,
-                options: .cumulativeSum
-            ) { _, stats, _ in
-                continuation.resume(returning: stats?.sumQuantity()?.doubleValue(for: unit) ?? 0)
-            }
-            store.execute(q)
-        }
-        ounces = total
+        guard !Task.isCancelled else { return }
+        let today = Calendar.current.startOfDay(for: Date())
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let ounces = await ouncesOn(date: today) ?? 0
+        guard generation == refreshGeneration, !Task.isCancelled else { return }
+        latestReading = (today, ounces)
     }
 
     private func startObserving(type: HKQuantityType) {
@@ -68,9 +60,10 @@ final class WaterReader {
         store.execute(q)
     }
 
-    /// Returns the total fl oz consumed on a given day (used for past-day reset checks).
-    func ouncesOn(date: Date) async -> Double {
-        guard let waterType else { return 0 }
+    /// Nil means there is no readable total, including denied access or a failed query.
+    /// HealthKit deliberately doesn't distinguish denied read access from missing samples.
+    func ouncesOn(date: Date) async -> Double? {
+        guard let waterType, authStatus == .authorized else { return nil }
         let cal = Calendar.current
         let start = cal.startOfDay(for: date)
         let end = cal.date(byAdding: .day, value: 1, to: start) ?? date
@@ -81,8 +74,8 @@ final class WaterReader {
                 quantityType: waterType,
                 quantitySamplePredicate: predicate,
                 options: .cumulativeSum
-            ) { _, stats, _ in
-                continuation.resume(returning: stats?.sumQuantity()?.doubleValue(for: unit) ?? 0)
+            ) { _, stats, error in
+                continuation.resume(returning: error == nil ? stats?.sumQuantity()?.doubleValue(for: unit) : nil)
             }
             store.execute(q)
         }

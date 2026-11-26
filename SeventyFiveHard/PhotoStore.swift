@@ -20,37 +20,44 @@ final class PhotoStore {
         self.directory = dir
     }
 
-    func url(for date: Date) -> URL {
-        directory.appendingPathComponent(Self.filename(for: date))
+    private func url(forDayKey dayKey: String) -> URL {
+        directory.appendingPathComponent(dayKey).appendingPathExtension("jpg")
     }
 
-    /// All dates that have a saved photo, sorted most recent first.
-    func allPhotoDates() -> [Date] {
+    /// Photo date keys, sorted most recent first.
+    func allPhotoDayKeys() -> [String] {
         _ = revision
         let fm = FileManager.default
         let names = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        let dates: [Date] = names.compactMap { name in
+        let dayKeys: [String] = names.compactMap { name in
             guard name.hasSuffix(".jpg") else { return nil }
-            let stem = String(name.dropLast(4))
-            return Self.filenameFormatter.date(from: stem)
+            return String(name.dropLast(4))
         }
-        return dates.sorted(by: >)
+        return dayKeys.sorted(by: >)
     }
 
     func hasPhoto(for date: Date) -> Bool {
-        FileManager.default.fileExists(atPath: url(for: date).path)
+        hasPhoto(forDayKey: Self.dayKey(for: date))
+    }
+
+    func hasPhoto(forDayKey dayKey: String) -> Bool {
+        FileManager.default.fileExists(atPath: url(forDayKey: dayKey).path)
     }
 
     func loadImage(for date: Date) -> UIImage? {
-        let path = url(for: date).path
+        loadImage(forDayKey: Self.dayKey(for: date))
+    }
+
+    func loadImage(forDayKey dayKey: String) -> UIImage? {
+        let path = url(forDayKey: dayKey).path
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         return UIImage(contentsOfFile: path)
     }
 
     private var thumbnailCache: [String: UIImage] = [:]
 
-    func thumbnail(for date: Date, maxPixelSize: CGFloat = 64) -> UIImage? {
-        let url = url(for: date)
+    func thumbnail(forDayKey dayKey: String, maxPixelSize: CGFloat = 64) -> UIImage? {
+        let url = url(forDayKey: dayKey)
         let key = "\(url.lastPathComponent)|\(Int(maxPixelSize))|\(revision)"
         if let cached = thumbnailCache[key] { return cached }
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
@@ -73,7 +80,7 @@ final class PhotoStore {
     func save(_ image: UIImage, for date: Date) -> Bool {
         guard let data = image.jpegData(compressionQuality: 0.85) else { return false }
         do {
-            try data.write(to: url(for: date), options: .atomic)
+            try data.write(to: url(forDayKey: Self.dayKey(for: date)), options: .atomic)
             revision &+= 1
             return true
         } catch {
@@ -85,12 +92,16 @@ final class PhotoStore {
         let f = DateFormatter()
         f.calendar = Calendar(identifier: .gregorian)
         f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = .current
+        f.timeZone = .autoupdatingCurrent
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
 
-    private static func filename(for date: Date) -> String {
-        "\(filenameFormatter.string(from: date)).jpg"
+    static func dayKey(for date: Date) -> String {
+        filenameFormatter.string(from: date)
+    }
+
+    static func date(forDayKey dayKey: String) -> Date? {
+        filenameFormatter.date(from: dayKey)
     }
 }

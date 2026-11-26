@@ -2,6 +2,9 @@ import UIKit
 import ObjectiveC.runtime
 
 enum AppIconManager {
+    private static var requestedIcon: String?
+    private static var isUpdating = false
+
     /// Pass nil to revert to the primary icon. Names must match an
     /// alternate icon set declared in ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES.
     ///
@@ -9,8 +12,20 @@ enum AppIconManager {
     /// UIViewController.present(_:animated:completion:) for the duration of the call.
     static func setIcon(_ name: String?) async {
         guard UIApplication.shared.supportsAlternateIcons else { return }
-        if UIApplication.shared.alternateIconName == name { return }
+        requestedIcon = name
+        guard !isUpdating else { return }
+        isUpdating = true
+        defer { isUpdating = false }
 
+        // Progress restoration can request another icon while iOS is applying the previous one.
+        while UIApplication.shared.alternateIconName != requestedIcon {
+            let icon = requestedIcon
+            await applyIcon(icon)
+            if requestedIcon == icon { return }
+        }
+    }
+
+    private static func applyIcon(_ name: String?) async {
         let swizzle = PresentSwizzle()
         swizzle.install()
         defer { swizzle.uninstall() }

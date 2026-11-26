@@ -1,9 +1,8 @@
 import SwiftUI
 
 struct GalleryView: View {
-    let startDate: Date
-    let totalDays: Int
     let store: PhotoStore
+    let completedDayKeys: [String]
 
     @Environment(\.dismiss) private var dismiss
     @State private var selection: PhotoEntry?
@@ -11,7 +10,7 @@ struct GalleryView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                GalleryGrid(store: store, startDate: startDate) { entry in
+                GalleryGrid(store: store, completedDayKeys: completedDayKeys) { entry in
                     selection = entry
                 }
                 .padding(16)
@@ -31,30 +30,37 @@ struct GalleryView: View {
 }
 
 struct PhotoEntry: Identifiable {
+    let dayKey: String
     let date: Date
-    let dayNumber: Int
-    var id: Date { date }
+    let dayNumber: Int?
+    var id: String { dayKey }
+
+    var title: String {
+        if let dayNumber { return "Day \(dayNumber)" }
+        return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    init?(dayKey: String, completedDayKeys: [String]) {
+        guard let date = PhotoStore.date(forDayKey: dayKey) else { return nil }
+        self.dayKey = dayKey
+        self.date = date
+        dayNumber = completedDayKeys.firstIndex(of: dayKey).map { $0 + 1 }
+    }
 }
 
 // MARK: - Grid (built from the same primitives as the mosaic)
 
 private struct GalleryGrid: View {
     let store: PhotoStore
-    let startDate: Date
+    let completedDayKeys: [String]
     let onTap: (PhotoEntry) -> Void
 
     private let columnCount = 2
     private let spacing: CGFloat = 8
 
     private var entries: [PhotoEntry] {
-        _ = store.revision
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: startDate)
-        return store.allPhotoDates().compactMap { date in
-            let day = calendar.dateComponents([.day], from: start, to: calendar.startOfDay(for: date)).day ?? 0
-            let dayNumber = day + 1
-            guard dayNumber >= 1 else { return nil }
-            return PhotoEntry(date: date, dayNumber: dayNumber)
+        store.allPhotoDayKeys().compactMap { dayKey in
+            PhotoEntry(dayKey: dayKey, completedDayKeys: completedDayKeys)
         }
     }
 
@@ -86,7 +92,7 @@ private struct GalleryGrid: View {
             Color.primary.opacity(0.05)
                 .frame(width: side, height: side)
 
-            if let img = store.thumbnail(for: entry.date, maxPixelSize: max(256, side * 3)) {
+            if let img = store.thumbnail(forDayKey: entry.dayKey, maxPixelSize: max(256, side * 3)) {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
@@ -94,7 +100,7 @@ private struct GalleryGrid: View {
                     .clipped()
             }
 
-            Text("Day \(entry.dayNumber)")
+            Text(entry.title)
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8)
@@ -145,13 +151,13 @@ private struct FullPhotoView: View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let image = store.loadImage(for: entry.date) {
+                if let image = store.loadImage(forDayKey: entry.dayKey) {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
                 }
             }
-            .navigationTitle("Day \(entry.dayNumber)")
+            .navigationTitle(entry.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

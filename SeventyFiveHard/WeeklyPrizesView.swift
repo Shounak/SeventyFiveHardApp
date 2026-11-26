@@ -6,7 +6,7 @@ struct WeeklyPrizesView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \WeeklyPrize.weekNumber) private var prizes: [WeeklyPrize]
 
-    let currentDay: Int
+    let completedDayCount: Int
 
     var body: some View {
         NavigationStack {
@@ -37,7 +37,7 @@ struct WeeklyPrizesView: View {
     @ViewBuilder
     private func row(for week: Int) -> some View {
         let range = WeeklyPrize.dayRange(for: week)
-        let unlocked = currentDay >= range.upperBound
+        let unlocked = completedDayCount >= range.upperBound
         let prize = prizeBinding(for: week)
 
         HStack(spacing: 14) {

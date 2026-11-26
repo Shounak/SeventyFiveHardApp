@@ -13,53 +13,19 @@ struct ContentView: View {
     @State private var showCamera = false
     @State private var showGallery = false
     @State private var showResetConfirm = false
-    @State private var pendingMissedReset = false
     @State private var showPrizes = false
+    @State private var progressError: String?
+    @State private var startOfToday = Calendar.current.startOfDay(for: Date())
+    @State private var celebratedDay: Date?
 
-    private let totalDays = 75
+    private let totalDays = ChallengeState.goalDays
 
     private var challenge: ChallengeState? { states.first }
-
-    private var startOfToday: Date { Calendar.current.startOfDay(for: Date()) }
-
-    private var dayNumber: Int {
-        guard let start = challenge?.startDate else { return 1 }
-        let days = Calendar.current.dateComponents([.day], from: start, to: startOfToday).day ?? 0
-        return days + 1
-    }
+    private var completedDayKeys: [String] { challenge?.completedDayKeys ?? [] }
+    private var completedDayCount: Int { completedDayKeys.count }
 
     private var todayEntry: DayEntry? {
         entries.first { Calendar.current.isDate($0.date, inSameDayAs: startOfToday) }
-    }
-
-    private func missedPriorDay() async -> Bool {
-        guard
-            let start = challenge?.startDate,
-            start < startOfToday,
-            let previousDay = Calendar.current.date(byAdding: .day, value: -1, to: startOfToday)
-        else {
-            return false
-        }
-
-        // If the challenge had not started by the previous day, there is no prior day to miss.
-        guard previousDay >= Calendar.current.startOfDay(for: start) else {
-            return false
-        }
-
-        for entry in entries {
-            guard Calendar.current.isDate(entry.date, inSameDayAs: previousDay) else {
-                continue
-            }
-
-            let waterMet = (await waterReader.ouncesOn(date: entry.date)) >= WaterReader.goalFlOz
-            let photoTaken = photoStore.hasPhoto(for: entry.date)
-
-            if !entry.allComplete(waterMetGoal: waterMet, photoTaken: photoTaken) {
-                return true
-            }
-        }
-
-        return false
     }
 
     var body: some View {
@@ -83,40 +49,47 @@ struct ContentView: View {
                     .padding(.bottom, 24)
                 }
 
-                ConfettiView(trigger: todayAllComplete)
+                ConfettiView(trigger: celebratedDay == startOfToday)
             }
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear(perform: bootstrap)
-            .task {
+            .task(id: scenePhase == .active ? startOfToday : nil) {
+                guard scenePhase == .active else { return }
+                let today = startOfToday
+                guard let state = bootstrap(on: today) else { return }
                 await waterReader.requestAuthorizationAndStartObserving()
-                await AppIconManager.setIcon(iconNameForToday)
+                await waterReader.refresh()
+                await restorePastCompletions(for: state, before: today)
+                if !Task.isCancelled { saveTodayCompletion() }
             }
-            .onChange(of: dayNumber) { _, _ in
-                Task { await AppIconManager.setIcon(iconNameForToday) }
+            .task(id: scenePhase == .active ? challenge?.completedDayKeys.count : nil) {
+                guard !Task.isCancelled, scenePhase == .active, challenge != nil else { return }
+                let remaining = totalDays - completedDayCount
+                let icon = remaining > 0 ? String(format: "AppIconDay%02d", remaining) : nil
+                await AppIconManager.setIcon(icon)
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    Task {
-                        await waterReader.refresh()
-                        await AppIconManager.setIcon(iconNameForToday)
-                    }
-                }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active { updateToday() }
             }
-            .alert("Missed a day", isPresented: $pendingMissedReset) {
-                Button("Reset to Day 1", role: .destructive) { resetChallenge() }
-                Button("Not now", role: .cancel) {}
-            } message: {
-                Text("75 Hard rules: missing any task on a day means starting over. Reset now?")
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                updateToday()
+            }
+            .onChange(of: todayCompletionEntry?.date, initial: true) { _, date in
+                if date != nil { saveTodayCompletion() }
+            }
+            .alert("Progress update", isPresented: progressErrorBinding, presenting: progressError) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { notice in
+                Text(notice)
             }
             .confirmationDialog(
-                "Reset to Day 1?",
+                "Reset progress?",
                 isPresented: $showResetConfirm,
                 titleVisibility: .visible
             ) {
                 Button("Reset", role: .destructive) { resetChallenge() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This wipes all 75 Hard progress and restarts from today.")
+                Text("This clears your completed days and restarts from today.")
             }
             .fullScreenCover(isPresented: $showCamera) {
                 CameraView { image in
@@ -125,14 +98,10 @@ struct ContentView: View {
                 .ignoresSafeArea()
             }
             .sheet(isPresented: $showGallery) {
-                GalleryView(
-                    startDate: challenge?.startDate ?? startOfToday,
-                    totalDays: totalDays,
-                    store: photoStore
-                )
+                GalleryView(store: photoStore, completedDayKeys: completedDayKeys)
             }
             .sheet(isPresented: $showPrizes) {
-                WeeklyPrizesView(currentDay: dayNumber)
+                WeeklyPrizesView(completedDayCount: completedDayCount)
                     .presentationDetents([.large])
             }
         }
@@ -140,11 +109,11 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 6) {
-            Text("DAY")
+            Text("DAYS COMPLETED")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.themeText)
                 .tracking(4)
-            Text("\(dayNumber)")
+            Text("\(completedDayCount)")
                 .font(.system(size: 76, weight: .heavy, design: .rounded))
                 .foregroundStyle(Theme.highlight)
                 .contentTransition(.numericText())
@@ -155,10 +124,8 @@ struct ContentView: View {
 
             MosaicProgressBar(
                 store: photoStore,
-                startDate: challenge?.startDate ?? startOfToday,
                 totalDays: totalDays,
-                currentDay: dayNumber,
-                tint: .white,
+                completedDayKeys: completedDayKeys,
                 trackBackground: Color.white.opacity(0.25)
             )
             .padding(.top, 12)
@@ -166,7 +133,7 @@ struct ContentView: View {
 
             MilestoneStrip(
                 totalDays: totalDays,
-                currentDay: dayNumber
+                completedDayCount: completedDayCount
             )
             .padding(.top, 4)
             .padding(.horizontal, 4)
@@ -203,7 +170,7 @@ struct ContentView: View {
     private func checklist(for entry: DayEntry) -> some View {
         VStack(spacing: 12) {
             DietRow(entry: entry, tint: Theme.green)
-            WaterRow(reader: waterReader, tint: Theme.green)
+            WaterRow(reader: waterReader, date: startOfToday, tint: Theme.green)
             RuleRow(
                 title: "Workout",
                 subtitle: "Usually CrossFit class at 5:30",
@@ -256,7 +223,7 @@ struct ContentView: View {
         Button(role: .destructive) {
             showResetConfirm = true
         } label: {
-            Label("Reset to Day 1", systemImage: "arrow.counterclockwise")
+            Label("Reset Progress", systemImage: "arrow.counterclockwise")
                 .font(.subheadline.weight(.medium))
         }
         .buttonStyle(.bordered)
@@ -264,22 +231,13 @@ struct ContentView: View {
     }
 
     private var nextRewardSummary: String? {
-        let today = min(max(dayNumber, 1), totalDays)
         for week in 1...WeeklyPrize.totalWeeks {
-            let unlock = WeeklyPrize.unlockDay(for: week)
-            if today <= unlock {
-                let prizeText = prizes.first(where: { $0.weekNumber == week })?.prize ?? ""
-                let remaining = unlock - today
-                let countLabel: String = {
-                    if remaining == 0 { return "today" }
-                    if remaining == 1 { return "in 1 day" }
-                    return "in \(remaining) days"
-                }()
-                if prizeText.trimmingCharacters(in: .whitespaces).isEmpty {
-                    return "Week \(week) prize unlocks \(countLabel) — tap to set"
-                }
-                return "Next prize \(countLabel): \(prizeText)"
-            }
+            let remaining = WeeklyPrize.unlockDay(for: week) - completedDayCount
+            guard remaining > 0 else { continue }
+            let countLabel = remaining == 1 ? "1 more completed day" : "\(remaining) more completed days"
+            let prize = prizes.first(where: { $0.weekNumber == week })?.prize ?? ""
+            let title = prize.trimmingCharacters(in: .whitespaces).isEmpty ? "Week \(week) prize" : prize
+            return "\(title) in \(countLabel)"
         }
         return nil
     }
@@ -291,52 +249,148 @@ struct ContentView: View {
         )
     }
 
-    private func bootstrap() {
-        if challenge == nil {
-            modelContext.insert(ChallengeState(startDate: startOfToday))
-        }
-        if todayEntry == nil {
-            modelContext.insert(DayEntry(date: startOfToday))
-        }
-        Task {
-            if await missedPriorDay() {
-                pendingMissedReset = true
+    private func updateToday() {
+        startOfToday = Calendar.current.startOfDay(for: Date())
+    }
+
+    private func bootstrap(on today: Date) -> ChallengeState? {
+        do {
+            // Fetch directly so startup doesn't mistake a not-yet-refreshed @Query for missing data.
+            let state: ChallengeState
+            if let existing = try modelContext.fetch(FetchDescriptor<ChallengeState>()).first {
+                state = existing
+            } else {
+                state = ChallengeState(startDate: today)
+                modelContext.insert(state)
             }
+            if !state.fishOilHistoryMigrated {
+                let savedEntries = try modelContext.fetch(FetchDescriptor<DayEntry>())
+                state.migrateFishOilHistory(on: today, entries: savedEntries)
+            }
+            let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today) ?? today
+            var todayDescriptor = FetchDescriptor<DayEntry>(predicate: #Predicate {
+                $0.date >= today && $0.date < tomorrow
+            })
+            todayDescriptor.fetchLimit = 1
+            if try modelContext.fetch(todayDescriptor).isEmpty {
+                modelContext.insert(DayEntry(date: today))
+            }
+            try modelContext.save()
+            return state
+        } catch {
+            modelContext.rollback()
+            progressError = "Couldn't load your progress. \(error.localizedDescription)"
+            return nil
         }
     }
 
-    private var iconNameForToday: String? {
-        let day = min(max(dayNumber, 1), totalDays)
-        let countdown = totalDays - day + 1
-        return String(format: "AppIconDay%02d", countdown)
+    private func restorePastCompletions(for state: ChallengeState, before today: Date) async {
+        guard !Task.isCancelled, state.completedDayKeys.count < totalDays else { return }
+        let start = state.startDate
+        let descriptor = FetchDescriptor<DayEntry>(
+            predicate: #Predicate { $0.date >= start && $0.date < today },
+            sortBy: [SortDescriptor(\.date)]
+        )
+        do {
+            for entry in try modelContext.fetch(descriptor) {
+                guard !Task.isCancelled, state.startDate == start,
+                      state.completedDayKeys.count < totalDays else { return }
+                let date = entry.date
+                let dayKey = PhotoStore.dayKey(for: date)
+                guard !state.completedDayKeys.contains(dayKey), entry.checklistComplete else { continue }
+                let photoTaken = entry.progressPhoto || photoStore.hasPhoto(forDayKey: dayKey)
+                guard photoTaken else { continue }
+
+                let waterMetGoal: Bool
+                if entry.water {
+                    waterMetGoal = true
+                } else {
+                    let ounces = await waterReader.ouncesOn(date: date)
+                    waterMetGoal = (ounces ?? 0) >= WaterReader.goalFlOz
+                }
+                guard !Task.isCancelled, state.startDate == start else { return }
+                try saveCompletion(for: entry, dayKey: dayKey, in: state, waterMetGoal: waterMetGoal, photoTaken: photoTaken)
+            }
+        } catch {
+            progressError = "Couldn't restore past completions. \(error.localizedDescription)"
+        }
     }
 
-    private var todayAllComplete: Bool {
-        guard let entry = todayEntry else { return false }
-        let waterMet = waterReader.metGoal
-        let photoTaken = photoStore.hasPhoto(for: startOfToday)
-        return entry.allComplete(waterMetGoal: waterMet, photoTaken: photoTaken)
+    private var todayCompletionEntry: DayEntry? {
+        _ = photoStore.revision
+        guard let challenge, challenge.completedDayKeys.count < totalDays,
+              let entry = todayEntry, entry.date >= challenge.startDate,
+              !challenge.completedDayKeys.contains(PhotoStore.dayKey(for: startOfToday)) else { return nil }
+        let complete = entry.allComplete(
+            waterMetGoal: waterReader.ounces(for: startOfToday) >= WaterReader.goalFlOz,
+            photoTaken: photoStore.hasPhoto(for: startOfToday)
+        )
+        return complete ? entry : nil
+    }
+
+    private func saveTodayCompletion() {
+        guard let state = challenge, let entry = todayCompletionEntry else { return }
+        do {
+            let dayKey = PhotoStore.dayKey(for: startOfToday)
+            if try saveCompletion(for: entry, dayKey: dayKey, in: state, waterMetGoal: true, photoTaken: true) {
+                celebratedDay = startOfToday
+            }
+        } catch {
+            progressError = "Couldn't save today's completion. \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    private func saveCompletion(
+        for entry: DayEntry, dayKey: String, in state: ChallengeState, waterMetGoal: Bool, photoTaken: Bool
+    ) throws -> Bool {
+        guard state.recordCompletion(for: entry, dayKey: dayKey, waterMetGoal: waterMetGoal, photoTaken: photoTaken) else {
+            return false
+        }
+        do {
+            try modelContext.save()
+            return true
+        } catch {
+            state.completedDayKeys.removeLast()
+            throw error
+        }
+    }
+
+    private var progressErrorBinding: Binding<Bool> {
+        Binding(
+            get: { progressError != nil },
+            set: { if !$0 { progressError = nil } }
+        )
     }
 
     private func resetChallenge() {
-        for entry in entries {
-            modelContext.delete(entry)
+        do {
+            for entry in try modelContext.fetch(FetchDescriptor<DayEntry>()) {
+                modelContext.delete(entry)
+            }
+            if let state = try modelContext.fetch(FetchDescriptor<ChallengeState>()).first {
+                state.startDate = startOfToday
+                state.skippedDates = []
+                state.completedDayKeys = []
+                state.fishOilRequiredFrom = startOfToday
+                state.fishOilHistoryMigrated = true
+            } else {
+                modelContext.insert(ChallengeState(startDate: startOfToday))
+            }
+            modelContext.insert(DayEntry(date: startOfToday))
+            try modelContext.save()
+            celebratedDay = nil
+        } catch {
+            modelContext.rollback()
+            progressError = "Couldn't reset your progress. \(error.localizedDescription)"
         }
-        if let state = challenge {
-            state.startDate = startOfToday
-        } else {
-            modelContext.insert(ChallengeState(startDate: startOfToday))
-        }
-        modelContext.insert(DayEntry(date: startOfToday))
     }
 }
 
 private struct MosaicProgressBar: View {
     let store: PhotoStore
-    let startDate: Date
     let totalDays: Int
-    let currentDay: Int
-    let tint: Color
+    let completedDayKeys: [String]
     var trackBackground: Color = Color.secondary.opacity(0.18)
 
     private let trackHeight: CGFloat = 12
@@ -346,19 +400,14 @@ private struct MosaicProgressBar: View {
         return GeometryReader { geo in
             let width = geo.size.width
             let cell = width / CGFloat(totalDays)
-            let progress = CGFloat(min(max(currentDay, 0), totalDays))
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(trackBackground)
 
-                Capsule()
-                    // .fill(tint.opacity(0.85))
-                    .frame(width: max(0, cell * progress))
-
                 HStack(spacing: 0) {
-                    ForEach(0..<totalDays, id: \.self) { index in
-                        thumbnail(forDayIndex: index, size: cell)
+                    ForEach(completedDayKeys, id: \.self) { dayKey in
+                        thumbnail(forDayKey: dayKey, size: cell)
                             .frame(width: cell, height: trackHeight)
                     }
                 }
@@ -369,23 +418,22 @@ private struct MosaicProgressBar: View {
     }
 
     @ViewBuilder
-    private func thumbnail(forDayIndex index: Int, size: CGFloat) -> some View {
-        let date = Calendar.current.date(byAdding: .day, value: index, to: startDate) ?? startDate
-        if let img = store.thumbnail(for: date, maxPixelSize: max(32, size * 4)) {
+    private func thumbnail(forDayKey dayKey: String, size: CGFloat) -> some View {
+        if let img = store.thumbnail(forDayKey: dayKey, maxPixelSize: max(32, size * 4)) {
             Image(uiImage: img)
                 .resizable()
                 .scaledToFill()
                 .frame(width: size, height: trackHeight)
                 .clipped()
         } else {
-            Color.clear
+            Color.white.opacity(0.85)
         }
     }
 }
 
 private struct MilestoneStrip: View {
     let totalDays: Int
-    let currentDay: Int
+    let completedDayCount: Int
     var unlockedColor: Color = Theme.highlight
     var lockedColor: Color = Color.white.opacity(0.2)
 
@@ -397,7 +445,7 @@ private struct MilestoneStrip: View {
                 ForEach(1...WeeklyPrize.totalWeeks, id: \.self) { week in
                     let unlockDay = WeeklyPrize.unlockDay(for: week)
                     let centerX = (CGFloat(unlockDay) - 0.5) * (width / CGFloat(totalDays))
-                    let unlocked = currentDay >= unlockDay
+                    let unlocked = completedDayCount >= unlockDay
                     Image(systemName: unlocked ? "gift.fill" : "gift")
                         .font(.caption2)
                         .foregroundStyle(unlocked ? unlockedColor : lockedColor)
@@ -511,6 +559,7 @@ private struct DietRow: View {
                     SubItemRow(title: "Breakfast", icon: "frying.pan.fill", tint: tint, parentComplete: complete, isOn: $entry.meal1)
                     SubItemRow(title: "Fruit 1", icon: "applelogo", tint: tint, parentComplete: complete, isOn: $entry.fruit1)
                     SubItemRow(title: "Protein shake 1", icon: "takeoutbag.and.cup.and.straw.fill", tint: tint, parentComplete: complete, isOn: $entry.shake1)
+                    SubItemRow(title: "Fish Oil", icon: "fish.fill", tint: tint, parentComplete: complete, isOn: $entry.fishOil)
                     SubItemRow(title: "Dinner", icon: "fork.knife", tint: tint, parentComplete: complete, isOn: $entry.meal2)
                     SubItemRow(title: "Fruit 2", icon: "carrot.fill", tint: tint, parentComplete: complete, isOn: $entry.fruit2)
                     SubItemRow(title: "Protein shake 2", icon: "cup.and.saucer.fill", tint: tint, parentComplete: complete, isOn: $entry.shake2)
@@ -524,10 +573,8 @@ private struct DietRow: View {
     }
 
     private var dietSummary: String {
-        let count = [entry.meal1, entry.meal2, entry.fruit1, entry.fruit2, entry.shake1, entry.shake2]
-            .filter { $0 }
-            .count
-        return "\(count) of 6 complete"
+        let items = [entry.meal1, entry.meal2, entry.fruit1, entry.fruit2, entry.shake1, entry.shake2, entry.fishOil]
+        return "\(items.filter { $0 }.count) of \(items.count) complete"
     }
 }
 
@@ -586,12 +633,13 @@ private struct SubItemRow: View {
 
 private struct WaterRow: View {
     let reader: WaterReader
+    let date: Date
     let tint: Color
 
     private var goal: Double { WaterReader.goalFlOz }
-    private var ounces: Double { reader.ounces }
+    private var ounces: Double { reader.ounces(for: date) }
     private var fraction: Double { min(ounces / goal, 1.0) }
-    private var met: Bool { reader.metGoal }
+    private var met: Bool { ounces >= goal }
 
     var body: some View {
         HStack(spacing: 14) {
@@ -677,5 +725,5 @@ private struct ProgressPhotoRow: View {
 
 #Preview {
     ContentView()
-        .modelContainer(for: [DayEntry.self, ChallengeState.self], inMemory: true)
+        .modelContainer(for: [DayEntry.self, ChallengeState.self, WeeklyPrize.self], inMemory: true)
 }
